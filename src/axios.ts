@@ -12,30 +12,52 @@ export interface AxiosAdapterConfig {
   onDrift?: (url: string, drifts: DriftItem[]) => void;
 }
 
+// marks an instance we've attached to and holds its current config.
+// Symbol.for so the CJS and ESM builds recognise each other's state.
+const ADAPTER_STATE = Symbol.for('api-diff.axios-adapter');
+
+interface AdapterState {
+  config: AxiosAdapterConfig;
+}
+
 export function createAxiosAdapter<T extends AxiosLike>(
   axiosInstance: T,
   config: AxiosAdapterConfig = {}
 ): T {
-  const {
-    mode = 'warn',
-    strict = false,
-    ignore = [],
-    maxResponseTime,
-    enabled = true,
-    onDrift,
-  } = config;
+  const tagged = axiosInstance as T & { [ADAPTER_STATE]?: AdapterState };
 
-  if (!enabled) return axiosInstance;
+  // already attached — swap in the new config instead of stacking interceptors
+  const existing = tagged[ADAPTER_STATE];
+  if (existing) {
+    existing.config = config;
+    return axiosInstance;
+  }
+
+  if (config.enabled === false) return axiosInstance;
+
+  const state: AdapterState = { config };
+  tagged[ADAPTER_STATE] = state;
 
   // request interceptor — stamp start time onto config
   axiosInstance.interceptors.request.use((cfg: any) => {
-    cfg.__apiDiffStart = performance.now();
+    if (state.config.enabled !== false) cfg.__apiDiffStart = performance.now();
     return cfg;
   });
 
   // response interceptor — check drift
   axiosInstance.interceptors.response.use(
     (response: AxiosResponse) => {
+      const {
+        mode = 'warn',
+        strict = false,
+        ignore = [],
+        maxResponseTime,
+        enabled = true,
+        onDrift,
+      } = state.config;
+
+      if (!enabled) return response;
+
       const url = extractUrl(response);
       const responseTime = extractResponseTime(response);
       const schema = getSchema(url);
@@ -43,7 +65,7 @@ export function createAxiosAdapter<T extends AxiosLike>(
       if (!schema) return response;
 
       const data = response.data;
-      if (typeof data !== 'object' || data === null) return response;
+      if (!isJsonData(data)) return response;
 
       const result = diffResponse(data, schema, '', strict, ignore);
       const isSlowBreach =
@@ -84,6 +106,15 @@ export function createAxiosAdapter<T extends AxiosLike>(
   );
 
   return axiosInstance;
+}
+
+// a parsed JSON body is a plain object or an array — skip anything else, such
+// as the ArrayBuffer, Buffer, Blob or stream from a non-JSON responseType
+function isJsonData(data: unknown): data is object {
+  if (Array.isArray(data)) return true;
+  if (typeof data !== 'object' || data === null) return false;
+  const proto = Object.getPrototypeOf(data);
+  return proto === Object.prototype || proto === null;
 }
 
 function extractUrl(response: AxiosResponse): string {

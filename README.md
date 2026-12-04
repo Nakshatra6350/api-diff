@@ -343,7 +343,9 @@ const client = createAxiosAdapter(axios.create({ baseURL: '/api' }), { mode: 'wa
 
 It accepts the same options as `init()` — `mode`, `strict`, `ignore`, `maxResponseTime`, `enabled`, `onDrift` — and you do not need to call `init()` when you only use Axios. Axios is an optional peer dependency; nothing is installed unless you already use it.
 
-Call `createAxiosAdapter` once per instance — calling it again on the same instance adds a second set of interceptors. Responses Axios rejects (4xx/5xx by default) are passed through without inspection.
+Calling `createAxiosAdapter` again on the same instance updates its config instead of adding a second set of interceptors — the same way `init()` behaves for `fetch`. Pass `enabled: false` to turn checking off for an instance.
+
+Only parsed JSON is inspected: data from `responseType: 'arraybuffer'`, `'blob'`, `'stream'` or `'text'` is skipped. Responses Axios rejects (4xx/5xx by default) are passed through without inspection.
 
 ---
 
@@ -590,7 +592,7 @@ const handleDrift: OnDriftCallback = (url, drifts) => {
 1. `defineSchema()` registers URL patterns compiled to regex at registration time — zero overhead per request
 2. `init()` wraps `globalThis.fetch` with a thin interceptor
 3. Every `fetch` call passes through — if the URL path matches a pattern, the response is considered for inspection
-4. Only JSON responses are inspected — `Content-Type` must be `application/json` or end in `+json`. `204` and `304` responses are skipped, as is anything whose `Content-Length` exceeds 1MB (with a warning). `4xx`/`5xx` responses are still checked when they are JSON. Everything that passes is cloned and the clone is parsed
+4. Only JSON responses are inspected — `Content-Type` must be `application/json` or end in `+json`. `204` and `304` responses are skipped, as is anything over 1MB (with a warning) — checked against `Content-Length` first, then while reading, so chunked responses and compressed bodies are capped too. `4xx`/`5xx` responses are still checked when they are JSON. Everything that passes is cloned and the clone is parsed
 5. The parsed data is deep-compared against the schema field by field, type by type, index by index for arrays
 6. In strict mode, the response is also checked for fields not present in the schema
 7. The ignore list is evaluated using four matching strategies: bare name, `root.` prefix, `[*]` wildcard, and exact path
@@ -614,6 +616,27 @@ These are not competitors. Use Zod for domain validation and `api-diff` as an ea
 ---
 
 ## Changelog
+
+### v0.5.1
+- 🔧 TypeScript: CommonJS projects using `moduleResolution: node16` can import the package again (`require` now resolves to the `.d.cts` types)
+- 🔧 Responses with no `Content-Length` (chunked) or one that undercounts (compressed) are now capped at 1MB while reading, instead of being buffered in full
+- 🔧 Axios adapter skips non-JSON data — `arraybuffer`, `blob` and `stream` responses no longer report every field as missing
+- 🔧 Axios adapter: calling `createAxiosAdapter` again on the same instance updates its config instead of reporting every drift twice
+- 🔧 Strict mode reports unexpected `null` and array fields as `null` / `array` instead of `object`
+- 🔧 Build output is cleaned on every build, so stale files are no longer published
+
+### v0.5.0
+- ✨ Drift severity — every `DriftItem` carries `driftSeverity` (`breaking`, `warning`, `info`), and console output is labelled 🔴 / 🟡 / 🟢
+- ✨ Axios adapter — `createAxiosAdapter()` from `@nakshatra6350/api-diff/axios`, with Axios as an optional peer dependency
+- 🔧 Package entry points fixed — `import` previously resolved to an outdated build
+
+### v0.4.1
+- 🔧 `init()` and `restore()` are safe to call repeatedly — calling `init()` twice no longer breaks `fetch`
+- 🔧 Only JSON responses are inspected (`application/json` or `+json`); `204` and `304` are skipped; JSON `4xx`/`5xx` are still checked
+- 🔧 Full URLs, `URL` objects and `Request` objects match path schemas like `/api/users`
+- 🔧 The `*` wildcard now matches a path segment as documented
+- 🔧 Responses whose `Content-Length` exceeds 1MB are skipped with a warning
+- ✨ `isActive()` — returns whether the interceptor is installed
 
 ### v0.4.0
 - ✨ Granular ignore patterns — bare field name (everywhere), `root.field` (root only), `arr[*].field` (array items only), exact path

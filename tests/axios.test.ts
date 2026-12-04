@@ -206,3 +206,120 @@ describe('createAxiosAdapter', () => {
   });
 
 });
+
+// ── 0.5.1: non-JSON data and re-attaching ─────────────────────
+
+describe('createAxiosAdapter — non-JSON response data', () => {
+
+  class FakeReadable {
+    readable = true;
+    on() { return this; }
+  }
+
+  it.each([
+    ['an ArrayBuffer (responseType arraybuffer, browser)', new ArrayBuffer(16)],
+    ['a Uint8Array / Buffer (responseType arraybuffer, Node)', new Uint8Array(16)],
+    ['a Blob (responseType blob)', new Blob(['{"id":1}'])],
+    ['a stream (responseType stream)', new FakeReadable()],
+    ['a Date', new Date()],
+  ])('skips %s', async (_label, data) => {
+    const axios = makeAxiosMock(data);
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema);
+    createAxiosAdapter(axios, { mode: 'throw', onDrift });
+
+    await expect(axios.request({ url: '/api/users' })).resolves.toBeDefined();
+    expect(onDrift).not.toHaveBeenCalled();
+  });
+
+  it('still inspects a parsed JSON object', async () => {
+    const axios = makeAxiosMock(JSON.parse('{"id":1,"name":"Nakshatra"}'));
+    defineSchema('/api/users', userSchema);
+    createAxiosAdapter(axios, { mode: 'throw' });
+
+    await expect(axios.request({ url: '/api/users' })).rejects.toThrow('id: expected string, got number');
+  });
+
+  it('still inspects an object with a null prototype', async () => {
+    const data = Object.assign(Object.create(null), { id: 1, name: 'Nakshatra' });
+    const axios = makeAxiosMock(data);
+    defineSchema('/api/users', userSchema);
+    createAxiosAdapter(axios, { mode: 'throw' });
+
+    await expect(axios.request({ url: '/api/users' })).rejects.toThrow('Contract drift');
+  });
+
+});
+
+describe('createAxiosAdapter — calling it again on the same instance', () => {
+
+  it('does not add a second set of interceptors', async () => {
+    const axios = makeAxiosMock({ id: 1, name: 'Nakshatra' });
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema);
+
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+    await axios.request({ url: '/api/users' });
+
+    expect(axios.requestHandlers.length).toBe(1);
+    expect(axios.responseHandlers.length).toBe(1);
+    expect(onDrift).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies the latest config', async () => {
+    const axios = makeAxiosMock({ id: 1, name: 'Nakshatra' });
+    const first = vi.fn();
+    defineSchema('/api/users', userSchema);
+
+    createAxiosAdapter(axios, { mode: 'silent', onDrift: first });
+    const returned = createAxiosAdapter(axios, { mode: 'throw' });
+
+    expect(returned).toBe(axios);
+    await expect(axios.request({ url: '/api/users' })).rejects.toThrow('Contract drift');
+    expect(first).not.toHaveBeenCalled();
+  });
+
+  it('enabled: false on an attached instance turns checking off, and true turns it back on', async () => {
+    const axios = makeAxiosMock({ id: 1, name: 'Nakshatra' });
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema);
+
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+    createAxiosAdapter(axios, { mode: 'throw', onDrift, enabled: false });
+    await expect(axios.request({ url: '/api/users' })).resolves.toBeDefined();
+    expect(onDrift).not.toHaveBeenCalled();
+
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+    await axios.request({ url: '/api/users' });
+    expect(onDrift).toHaveBeenCalledTimes(1);
+  });
+
+  it('installs on a later call when the first call was disabled', async () => {
+    const axios = makeAxiosMock({ id: 1, name: 'Nakshatra' });
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema);
+
+    createAxiosAdapter(axios, { enabled: false });
+    expect(axios.responseHandlers.length).toBe(0);
+
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+    await axios.request({ url: '/api/users' });
+    expect(axios.responseHandlers.length).toBe(1);
+    expect(onDrift).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps separate instances independent', async () => {
+    const a = makeAxiosMock({ id: 1, name: 'Nakshatra' });
+    const b = makeAxiosMock({ id: 1, name: 'Nakshatra' });
+    defineSchema('/api/users', userSchema);
+
+    createAxiosAdapter(a, { mode: 'throw' });
+    createAxiosAdapter(b, { mode: 'silent' });
+
+    await expect(a.request({ url: '/api/users' })).rejects.toThrow('Contract drift');
+    await expect(b.request({ url: '/api/users' })).resolves.toBeDefined();
+  });
+
+});

@@ -471,3 +471,120 @@ describe('large responses', () => {
   });
 
 });
+
+// ── 0.5.1: size cap when Content-Length is missing or wrong ───
+
+describe('large responses without a usable Content-Length', () => {
+
+  const ONE_MB = 1024 * 1024;
+
+  // a JSON body exactly `size` bytes long that drifts on `id`
+  function jsonOfSize(size: number): string {
+    const base = JSON.stringify({ ...driftedUser, payload: '' });
+    return JSON.stringify({ ...driftedUser, payload: 'x'.repeat(size - base.length) });
+  }
+
+  // served in chunks with no Content-Length, like Transfer-Encoding: chunked
+  function chunked(body: string, headers: Record<string, string> = {}): Response {
+    const bytes = new TextEncoder().encode(body);
+    const chunkSize = 64 * 1024;
+    let offset = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (offset >= bytes.length) return controller.close();
+        controller.enqueue(bytes.slice(offset, offset + chunkSize));
+        offset += chunkSize;
+      },
+    });
+    return new Response(stream, {
+      headers: { 'Content-Type': 'application/json', ...headers },
+    });
+  }
+
+  async function run(response: Response, mode: 'warn' | 'throw' | 'silent' = 'warn') {
+    mockFetch(() => response);
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema);
+    init({ mode, onDrift });
+
+    const returned = await fetch('/api/users');
+
+    expect(returned).toBe(response);
+    return { onDrift, returned };
+  }
+
+  it('skips a chunked body over 1MB and leaves it readable for the app', async () => {
+    const body = jsonOfSize(1.5 * ONE_MB);
+    const { onDrift, returned } = await run(chunked(body));
+
+    expect(onDrift).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledTimes(1);
+    expect(console.warn).toHaveBeenCalledWith(
+      '[api-diff] Skipped large response on /api/users — body exceeds inspection limit of 1048576 bytes'
+    );
+    expect(await returned.text()).toBe(body);
+  });
+
+  it('skips a body bigger than its Content-Length claims (e.g. gzip)', async () => {
+    const { onDrift } = await run(chunked(jsonOfSize(1.5 * ONE_MB), { 'Content-Length': '2048' }));
+
+    expect(onDrift).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledWith(
+      expect.stringContaining('body exceeds inspection limit')
+    );
+  });
+
+  it('inspects a chunked body of exactly 1MB', async () => {
+    const { onDrift } = await run(chunked(jsonOfSize(ONE_MB)), 'silent');
+
+    expect(onDrift).toHaveBeenCalledTimes(1);
+    expect(onDrift.mock.calls[0][1][0].field).toBe('id');
+  });
+
+  it('skips a chunked body of 1MB plus one byte', async () => {
+    const { onDrift } = await run(chunked(jsonOfSize(ONE_MB + 1)), 'silent');
+
+    expect(onDrift).not.toHaveBeenCalled();
+  });
+
+  it('inspects a small chunked body', async () => {
+    const { onDrift } = await run(chunked(JSON.stringify(driftedUser)), 'silent');
+
+    expect(onDrift).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not throw for an oversized chunked body in throw mode', async () => {
+    const { onDrift } = await run(chunked(jsonOfSize(2 * ONE_MB)), 'throw');
+
+    expect(onDrift).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays quiet about an oversized chunked body in silent mode', async () => {
+    const { onDrift } = await run(chunked(jsonOfSize(2 * ONE_MB)), 'silent');
+
+    expect(onDrift).not.toHaveBeenCalled();
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  it('returns promptly from an endless stream the app never reads', async () => {
+    let pulled = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(new Uint8Array(64 * 1024).fill(0x20));
+      },
+    });
+    const response = new Response(endless, {
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+    const { onDrift, returned } = await run(response, 'silent');
+
+    expect(onDrift).not.toHaveBeenCalled();
+    // stopped just past 1MB rather than reading forever
+    expect(pulled).toBeLessThan(40);
+    await returned.body!.cancel();
+  });
+
+});
