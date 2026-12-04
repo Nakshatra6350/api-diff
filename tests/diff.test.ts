@@ -110,6 +110,21 @@ describe('diffResponse', () => {
     expect(result.drifts[0].driftSeverity).toBe('info');
   });
 
+  it('strict mode reports unexpected null and array fields by their real type', () => {
+    const result = diffResponse(
+      { id: '1', deletedAt: null, tags: ['a'], meta: { x: 1 } },
+      { id: { type: 'string' } },
+      '',
+      true
+    );
+    expect(result.drifts.map(d => [d.field, d.received])).toEqual([
+      ['deletedAt', 'null'],
+      ['tags', 'array'],
+      ['meta', 'object'],
+    ]);
+    expect(result.drifts.every(d => d.driftSeverity === 'info')).toBe(true);
+  });
+
   it('strict mode passes when no unexpected fields', () => {
     const result = diffResponse(
       { id: '1', name: 'Nakshatra' },
@@ -242,6 +257,12 @@ describe('diffResponse', () => {
       { value: { type: 'null' } }
     );
     expect(result.passed).toBe(true);
+  });
+
+  it('reports a null root as null, not object', () => {
+    const result = diffResponse(null, { id: { type: 'string' } });
+    expect(result.drifts[0].field).toBe('root');
+    expect(result.drifts[0].received).toBe('null');
   });
 
   it('reports error when root data is not an object', () => {

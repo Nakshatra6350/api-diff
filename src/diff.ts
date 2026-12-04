@@ -36,6 +36,13 @@ function shouldIgnore(fullKey: string, ignore: string[]): boolean {
   return false;
 }
 
+// typeof, but with 'array' and 'null' told apart from 'object'
+function typeOf(value: unknown): string {
+  if (Array.isArray(value)) return 'array';
+  if (value === null) return 'null';
+  return typeof value;
+}
+
 export function diffResponse(
   data: unknown,
   schema: ApiSchema,
@@ -49,7 +56,7 @@ export function diffResponse(
     const raw = {
       field: prefix || 'root',
       expected: 'object',
-      received: typeof data,
+      received: typeOf(data),
       severity: 'type_mismatch' as const,
     };
     return {
@@ -78,11 +85,7 @@ export function diffResponse(
     }
 
     const val = obj[key];
-    const actualType = Array.isArray(val)
-      ? 'array'
-      : val === null
-        ? 'null'
-        : typeof val;
+    const actualType = typeOf(val);
 
     if (actualType !== def.type) {
       const raw = {
@@ -126,7 +129,7 @@ export function diffResponse(
           const raw = {
             field: fullKey,
             expected: 'not in schema',
-            received: typeof obj[key],
+            received: typeOf(obj[key]),
             severity: 'unexpected' as const,
           };
           drifts.push({ ...raw, driftSeverity: classifySeverity(raw) });

@@ -9,7 +9,7 @@ const INTERCEPTOR_TAG = Symbol.for('api-diff.interceptor');
 
 type TaggedFetch = typeof fetch & { [INTERCEPTOR_TAG]?: typeof fetch };
 
-// responses larger than this are not cloned — cloning buffers the whole body
+// responses larger than this are not inspected — reading a clone buffers it
 const MAX_INSPECT_BYTES = 1024 * 1024; // 1MB
 
 let _mode: DiffMode = 'warn';
@@ -39,6 +39,40 @@ function isJson(response: Response): boolean {
     .trim()
     .toLowerCase();
   return contentType === 'application/json' || contentType.endsWith('+json');
+}
+
+// reads a clone of the body, giving up once it passes MAX_INSPECT_BYTES —
+// covers chunked responses with no Content-Length, and a Content-Length that
+// undercounts the decoded body (e.g. gzip). undefined means the cap was hit.
+async function readCappedBody(response: Response): Promise<string | undefined> {
+  const body = response.clone().body;
+  if (!body) return '';
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_INSPECT_BYTES) {
+      // stop pulling into our copy — the app's copy keeps streaming.
+      // not awaited: cancelling one half of a clone only settles once the
+      // other half is finished too, which may be never
+      reader.cancel().catch(() => {});
+      return undefined;
+    }
+    chunks.push(value);
+  }
+
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
 }
 
 export function init(config: DiffMode | InitConfig = 'warn'): void {
@@ -95,7 +129,8 @@ export function init(config: DiffMode | InitConfig = 'warn'): void {
       return response;
     }
 
-    // missing (→ 0) or unparseable (→ NaN) Content-Length is treated as safe
+    // declared too large — skip without cloning. A missing (→ 0) or
+    // unparseable (→ NaN) Content-Length falls through to the streamed cap
     const contentLength = Number(response.headers.get('content-length'));
     if (contentLength > MAX_INSPECT_BYTES) {
       if (_mode !== 'silent') {
@@ -108,7 +143,16 @@ export function init(config: DiffMode | InitConfig = 'warn'): void {
 
     let data: unknown = null;
     try {
-      data = await response.clone().json();
+      const text = await readCappedBody(response);
+      if (text === undefined) {
+        if (_mode !== 'silent') {
+          console.warn(
+            `[api-diff] Skipped large response on ${url} — body exceeds inspection limit of ${MAX_INSPECT_BYTES} bytes`
+          );
+        }
+        return response;
+      }
+      data = JSON.parse(text);
     } catch {
       // body could not be read or is not valid JSON — skip
       if (_mode === 'warn') {
