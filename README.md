@@ -951,7 +951,7 @@ These are not competitors. Use Zod for domain validation and `api-diff` as an ea
 
 ## Changelog
 
-### v1.0.0 (in progress)
+### v1.0.0
 
 Describing real APIs:
 - ✨ Schemas for `method` and `status` — `defineSchema(url, schema, { method, status })`, with status classes like `'4xx'`; the most specific match wins
