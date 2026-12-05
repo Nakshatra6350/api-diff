@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { init, restore, isActive, defineSchema, clearRegistry } from '../src/index.js';
+import { init, restore, isActive, flush, defineSchema, clearRegistry } from '../src/index.js';
 import type { ApiSchema } from '../src/index.js';
 import { getSchema } from '../src/schema.js';
 
@@ -56,6 +56,7 @@ describe('init() and restore() called repeatedly', () => {
     init({ mode: 'silent', onDrift });
 
     await fetch('/api/users');
+    await flush();
 
     expect(mock).toHaveBeenCalledTimes(1);
     expect(onDrift).toHaveBeenCalledTimes(1);
@@ -132,6 +133,7 @@ describe('init() and restore() called repeatedly', () => {
 
     expect(globalThis.fetch).toBe(mock);
     await fetch('/api/users');
+    await flush();
     expect(onDrift).not.toHaveBeenCalled();
   });
 
@@ -151,6 +153,7 @@ describe('init() and restore() called repeatedly', () => {
     init('silent');
 
     await fetch('/api/users');
+    await flush();
     expect(stale).not.toHaveBeenCalled();
     expect(fresh).toHaveBeenCalledTimes(1);
 
@@ -168,6 +171,7 @@ describe('init() and restore() called repeatedly', () => {
     restore();
 
     await captured('/api/users');
+    await flush();
     expect(mock).toHaveBeenCalledTimes(1);
     expect(onDrift).not.toHaveBeenCalled();
   });
@@ -186,6 +190,7 @@ describe('response types and status codes', () => {
     init({ mode: 'silent', onDrift });
 
     const returned = await fetch('/api/users');
+    await flush();
 
     expect(returned).toBe(response);
     return { onDrift, clone };
@@ -373,6 +378,7 @@ describe('URL matching', () => {
     init({ mode: 'silent', onDrift });
 
     await fetch(input);
+    await flush();
 
     expect(onDrift).toHaveBeenCalledTimes(1);
     expect(onDrift.mock.calls[0][0]).toBe('https://api.example.com/api/users?page=2');
@@ -400,6 +406,7 @@ describe('large responses', () => {
     init({ mode, onDrift });
 
     const returned = await fetch('/api/users');
+    await flush();
 
     expect(returned).toBe(response);
     return { onDrift, clone };
@@ -508,6 +515,7 @@ describe('large responses without a usable Content-Length', () => {
     init({ mode, onDrift });
 
     const returned = await fetch('/api/users');
+    await flush();
 
     expect(returned).toBe(response);
     return { onDrift, returned };

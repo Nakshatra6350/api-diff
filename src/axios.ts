@@ -1,7 +1,8 @@
-import { getSchema } from './schema.js';
-import { diffResponse } from './diff.js';
-import { severityLabel } from './severity.js';
-import type { DiffMode, DriftItem } from './types.js';
+import { findSchema } from './schema.js';
+import { checkResponse, sampled, validateSampling } from './report.js';
+import type { DedupeMemory } from './report.js';
+import { record } from './learn.js';
+import type { DiffMode, OnDriftCallback } from './types.js';
 
 export interface AxiosAdapterConfig {
   mode?: DiffMode;
@@ -9,7 +10,9 @@ export interface AxiosAdapterConfig {
   ignore?: string[];
   maxResponseTime?: number;
   enabled?: boolean;
-  onDrift?: (url: string, drifts: DriftItem[]) => void;
+  onDrift?: OnDriftCallback;
+  sampleRate?: number;
+  dedupe?: number;
 }
 
 // marks an instance we've attached to and holds its current config.
@@ -18,6 +21,7 @@ const ADAPTER_STATE = Symbol.for('api-diff.axios-adapter');
 
 interface AdapterState {
   config: AxiosAdapterConfig;
+  recent: DedupeMemory;
 }
 
 export function createAxiosAdapter<T extends AxiosLike>(
@@ -25,17 +29,19 @@ export function createAxiosAdapter<T extends AxiosLike>(
   config: AxiosAdapterConfig = {}
 ): T {
   const tagged = axiosInstance as T & { [ADAPTER_STATE]?: AdapterState };
+  validateSampling(config.sampleRate, config.dedupe);
 
   // already attached — swap in the new config instead of stacking interceptors
   const existing = tagged[ADAPTER_STATE];
   if (existing) {
     existing.config = config;
+    existing.recent.clear();
     return axiosInstance;
   }
 
   if (config.enabled === false) return axiosInstance;
 
-  const state: AdapterState = { config };
+  const state: AdapterState = { config, recent: new Map() };
   tagged[ADAPTER_STATE] = state;
 
   // request interceptor — stamp start time onto config
@@ -44,65 +50,61 @@ export function createAxiosAdapter<T extends AxiosLike>(
     return cfg;
   });
 
-  // response interceptor — check drift
+  // checks one response, throwing the drift error in throw mode
+  const check = (response: AxiosResponse): void => {
+    const {
+      mode = 'warn',
+      strict = false,
+      ignore = [],
+      maxResponseTime,
+      enabled = true,
+      onDrift,
+      sampleRate,
+      dedupe,
+    } = state.config;
+
+    if (!enabled) return;
+
+    const report = { mode, strict, ignore, maxResponseTime, onDrift, sampleRate, dedupe, recent: state.recent };
+    if (!sampled(report)) return;
+
+    const url = extractUrl(response);
+    const method = String(response.config?.method ?? 'get').toUpperCase();
+    const status = response.status ?? 200;
+    const data = response.data;
+
+    // learn mode records every JSON response, with or without a schema
+    if (mode === 'learn') {
+      if (isJsonData(data)) record(url, method, status, data);
+      return;
+    }
+
+    const entry = findSchema(url, method, status);
+    if (!entry) return;
+    if (!isJsonData(data)) return;
+
+    checkResponse(data, { url, method, status, responseTime: extractResponseTime(response) }, entry, report);
+  };
+
   axiosInstance.interceptors.response.use(
     (response: AxiosResponse) => {
-      const {
-        mode = 'warn',
-        strict = false,
-        ignore = [],
-        maxResponseTime,
-        enabled = true,
-        onDrift,
-      } = state.config;
-
-      if (!enabled) return response;
-
-      const url = extractUrl(response);
-      const responseTime = extractResponseTime(response);
-      const schema = getSchema(url);
-
-      if (!schema) return response;
-
-      const data = response.data;
-      if (!isJsonData(data)) return response;
-
-      const result = diffResponse(data, schema, '', strict, ignore);
-      const isSlowBreach =
-        maxResponseTime !== undefined && responseTime > maxResponseTime;
-
-      if (!result.passed || isSlowBreach) {
-        const driftsWithTime = result.drifts.map(d => ({ ...d, responseTime }));
-
-        if (onDrift) onDrift(url, driftsWithTime);
-
-        const parts: string[] = [];
-
-        if (isSlowBreach) {
-          parts.push(
-            `[api-diff] Slow response on ${url} — ${responseTime}ms exceeded maxResponseTime of ${maxResponseTime}ms`
-          );
-        }
-
-        if (!result.passed) {
-          const driftLines = driftsWithTime
-            .map(d =>
-              `  ${severityLabel(d.driftSeverity)}  ${d.field}: expected ${d.expected}, got ${d.received}`
-            )
-            .join('\n');
-          parts.push(
-            `[api-diff] Contract drift on ${url} (${responseTime}ms):\n${driftLines}`
-          );
-        }
-
-        const msg = parts.join('\n');
-        if (mode === 'warn') console.warn(msg);
-        else if (mode === 'throw') throw new Error(msg);
-      }
-
+      check(response);
       return response;
     },
-    (error: unknown) => Promise.reject(error)
+    // 4xx / 5xx reject in Axios — their bodies are checked here, then the
+    // original error carries on (or the drift error, in throw mode)
+    (error: unknown) => {
+      const response = (error as { response?: AxiosResponse } | null)?.response;
+      if (response && typeof response === 'object') {
+        try {
+          check(response);
+        } catch (driftError) {
+          (driftError as { cause?: unknown }).cause = error;
+          return Promise.reject(driftError);
+        }
+      }
+      return Promise.reject(error);
+    }
   );
 
   return axiosInstance;
@@ -135,6 +137,7 @@ function extractResponseTime(response: AxiosResponse): number {
 // minimal Axios type surface — avoids requiring @types/axios as a dependency
 interface AxiosResponse {
   data: unknown;
+  status?: number;
   config: Record<string, any>;
 }
 

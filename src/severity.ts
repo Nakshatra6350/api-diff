@@ -6,6 +6,8 @@ export function classifySeverity(
   if (drift.severity === 'unexpected') return 'info';
   if (drift.received === 'missing') return 'breaking';
   if (drift.received === 'null') return 'warning';
+  // right type, but a value the schema doesn't list
+  if (drift.severity === 'enum_mismatch') return 'warning';
   if (drift.severity === 'type_mismatch') return 'breaking';
   return 'warning';
 }

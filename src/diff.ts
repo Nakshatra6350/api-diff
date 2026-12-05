@@ -1,39 +1,42 @@
 import { classifySeverity } from './severity.js';
-import type { ApiSchema, DriftItem, DiffResult } from './types.js';
+import { isNode } from './schema.js';
+import type { ApiSchema, DriftItem, DiffResult, FieldMap, SchemaNode } from './types.js';
 
-function shouldIgnore(fullKey: string, ignore: string[]): boolean {
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// turns ignore patterns into one test, compiled once per diff
+function compileIgnore(ignore: string[]): (path: string) => boolean {
+  if (ignore.length === 0) return () => false;
+
+  const exact = new Set<string>();
+  const bare = new Set<string>();
+  const rootOnly = new Set<string>();
+  const wildcards: RegExp[] = [];
+
   for (const pattern of ignore) {
-    // 1. exact full path match — 'user.createdOnDate' or 'users[0].createdOnDate'
-    if (pattern === fullKey) return true;
-
-    // 2. bare field name — 'updatedAt' matches anywhere regardless of depth
-    if (!pattern.includes('.') && !pattern.includes('[')) {
-      // extract the trailing field name from fullKey, stripping array indexes
-      const fieldName = fullKey
-        .split('.')
-        .pop()
-        ?.replace(/\[\d+\].*/, '') ?? '';
-      if (pattern === fieldName) return true;
-    }
-
-    // 3. root-level prefix — 'root.createdOnDate' matches only top-level key
-    if (pattern.startsWith('root.')) {
-      const rootField = pattern.slice('root.'.length);
-      if (!fullKey.includes('.') && !fullKey.includes('[') && fullKey === rootField) {
-        return true;
-      }
-    }
-
-    // 4. wildcard array pattern — 'users[*].createdOnDate'
+    // 1. exact full path — 'user.createdOnDate' or 'users[0].createdOnDate'
+    exact.add(pattern);
+    // 2. bare field name — 'updatedAt' matches at any depth
+    if (!pattern.includes('.') && !pattern.includes('[')) bare.add(pattern);
+    // 3. root-level prefix — 'root.createdOnDate' matches only the top-level key
+    if (pattern.startsWith('root.')) rootOnly.add(pattern.slice('root.'.length));
+    // 4. array wildcard — 'users[*].createdOnDate' matches every index
     if (pattern.includes('[*]')) {
-      const safe = pattern
-        .replace(/\./g, '\\.')
-        .replace(/\[\*\]/g, '\\[\\d+\\]');
-      const regex = new RegExp(`^${safe}$`);
-      if (regex.test(fullKey)) return true;
+      const source = pattern.split('[*]').map(escapeRegex).join('\\[\\d+\\]');
+      wildcards.push(new RegExp(`^${source}$`));
     }
   }
-  return false;
+
+  return (path: string) => {
+    if (exact.has(path)) return true;
+    // trailing field name, without array indexes — 'users[0].name' → 'name'
+    const fieldName = path.split('.').pop()?.replace(/\[\d+\].*/, '') ?? '';
+    if (bare.has(fieldName)) return true;
+    if (rootOnly.has(path) && !path.includes('.') && !path.includes('[')) return true;
+    return wildcards.some(regex => regex.test(path));
+  };
 }
 
 // typeof, but with 'array' and 'null' told apart from 'object'
@@ -43,6 +46,120 @@ function typeOf(value: unknown): string {
   return typeof value;
 }
 
+function typeLabel(node: SchemaNode): string {
+  return Array.isArray(node.type) ? node.type.join(' | ') : (node.type as string);
+}
+
+function formatValue(value: unknown): string {
+  return typeof value === 'string' ? JSON.stringify(value) : String(value);
+}
+
+const hasOwn = (obj: object, key: string) => Object.prototype.hasOwnProperty.call(obj, key);
+
+interface Walk {
+  drifts: DriftItem[];
+  strict: boolean;
+  isIgnored: (path: string) => boolean;
+}
+
+function push(walk: Walk, raw: Omit<DriftItem, 'driftSeverity'>): void {
+  walk.drifts.push({ ...raw, driftSeverity: classifySeverity(raw) });
+}
+
+const childPath = (path: string, key: string) => (path ? `${path}.${key}` : key);
+
+// a node, or a field map standing for an object with those fields
+function checkShape(walk: Walk, value: unknown, shape: SchemaNode | FieldMap, path: string): void {
+  if (isNode(shape)) checkNode(walk, value, shape, path);
+  else checkNode(walk, value, { type: 'object', fields: shape }, path);
+}
+
+function checkNode(walk: Walk, value: unknown, node: SchemaNode, path: string): void {
+  const types: readonly string[] = Array.isArray(node.type) ? node.type : [node.type];
+  const actual = typeOf(value);
+
+  if (!types.includes(actual)) {
+    push(walk, {
+      field: path || 'root',
+      expected: typeLabel(node),
+      received: actual,
+      severity: 'type_mismatch',
+    });
+    return;
+  }
+
+  // enum limits the non-null values — type: ['string', 'null'] with an enum
+  // still accepts null
+  if (node.enum && value !== null && !node.enum.some(allowed => allowed === value)) {
+    push(walk, {
+      field: path || 'root',
+      expected: `one of ${node.enum.map(formatValue).join(' | ')}`,
+      received: formatValue(value),
+      severity: 'enum_mismatch',
+    });
+    return;
+  }
+
+  if (actual === 'object') {
+    checkObject(walk, value as Record<string, unknown>, node, path);
+  } else if (actual === 'array' && node.items) {
+    const items = node.items;
+    (value as unknown[]).forEach((item, index) => {
+      const itemPath = `${path}[${index}]`;
+      if (!walk.isIgnored(itemPath)) checkShape(walk, item, items, itemPath);
+    });
+  }
+}
+
+function checkObject(walk: Walk, obj: Record<string, unknown>, node: SchemaNode, path: string): void {
+  const { fields, additionalProperties } = node;
+
+  // an object with nothing described inside it is not looked into
+  if (!fields && !additionalProperties) return;
+
+  if (fields) {
+    for (const [key, def] of Object.entries(fields)) {
+      const fullKey = childPath(path, key);
+      if (walk.isIgnored(fullKey)) continue;
+
+      if (!hasOwn(obj, key)) {
+        if (def.required !== false) {
+          push(walk, {
+            field: fullKey,
+            expected: typeLabel(def),
+            received: 'missing',
+            severity: 'missing',
+          });
+        }
+        continue;
+      }
+
+      checkNode(walk, obj[key], def, fullKey);
+    }
+  }
+
+  // keys the schema doesn't list — checked against additionalProperties,
+  // or reported as unexpected in strict mode
+  if (!additionalProperties && !walk.strict) return;
+
+  for (const key of Object.keys(obj)) {
+    if (fields && hasOwn(fields, key)) continue;
+    const fullKey = childPath(path, key);
+    if (walk.isIgnored(fullKey)) continue;
+
+    if (additionalProperties) {
+      checkShape(walk, obj[key], additionalProperties, fullKey);
+    } else {
+      push(walk, {
+        field: fullKey,
+        expected: 'not in schema',
+        received: typeOf(obj[key]),
+        severity: 'unexpected',
+      });
+    }
+  }
+}
+
 export function diffResponse(
   data: unknown,
   schema: ApiSchema,
@@ -50,93 +167,7 @@ export function diffResponse(
   strict = false,
   ignore: string[] = []
 ): DiffResult {
-  const drifts: DriftItem[] = [];
-
-  if (typeof data !== 'object' || data === null) {
-    const raw = {
-      field: prefix || 'root',
-      expected: 'object',
-      received: typeOf(data),
-      severity: 'type_mismatch' as const,
-    };
-    return {
-      passed: false,
-      drifts: [{ ...raw, driftSeverity: classifySeverity(raw) }],
-    };
-  }
-
-  const obj = data as Record<string, unknown>;
-
-  // --- check schema fields against actual response ---
-  for (const [key, def] of Object.entries(schema)) {
-    const fullKey = prefix ? `${prefix}.${key}` : key;
-
-    if (!(key in obj)) {
-      if (def.required !== false) {
-        const raw = {
-          field: fullKey,
-          expected: def.type,
-          received: 'missing',
-          severity: 'missing' as const,
-        };
-        drifts.push({ ...raw, driftSeverity: classifySeverity(raw) });
-      }
-      continue;
-    }
-
-    const val = obj[key];
-    const actualType = typeOf(val);
-
-    if (actualType !== def.type) {
-      const raw = {
-        field: fullKey,
-        expected: def.type,
-        received: actualType,
-        severity: 'type_mismatch' as const,
-      };
-      drifts.push({ ...raw, driftSeverity: classifySeverity(raw) });
-      continue;
-    }
-
-    // recurse into nested objects
-    if (
-      def.type === 'object' &&
-      def.fields &&
-      typeof val === 'object' &&
-      val !== null
-    ) {
-      const nested = diffResponse(val, def.fields, fullKey, strict, ignore);
-      drifts.push(...nested.drifts);
-    }
-
-    // validate every item in arrays
-    if (def.type === 'array' && def.items && Array.isArray(val)) {
-      val.forEach((item, index) => {
-        const itemPrefix = `${fullKey}[${index}]`;
-        const itemResult = diffResponse(item, def.items!, itemPrefix, strict, ignore);
-        drifts.push(...itemResult.drifts);
-      });
-    }
-  }
-
-  // --- strict mode: flag unexpected fields not in schema ---
-  if (strict) {
-    const schemaKeys = new Set(Object.keys(schema));
-    for (const key of Object.keys(obj)) {
-      if (!schemaKeys.has(key)) {
-        const fullKey = prefix ? `${prefix}.${key}` : key;
-        if (!shouldIgnore(fullKey, ignore)) {
-          const raw = {
-            field: fullKey,
-            expected: 'not in schema',
-            received: typeOf(obj[key]),
-            severity: 'unexpected' as const,
-          };
-          drifts.push({ ...raw, driftSeverity: classifySeverity(raw) });
-        }
-      }
-    }
-  }
-
-  return { passed: drifts.length === 0, drifts };
+  const walk: Walk = { drifts: [], strict, isIgnored: compileIgnore(ignore) };
+  checkShape(walk, data, schema, prefix);
+  return { passed: walk.drifts.length === 0, drifts: walk.drifts };
 }
