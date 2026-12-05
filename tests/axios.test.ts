@@ -1,19 +1,23 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createAxiosAdapter } from '../src/axios.js';
 import { defineSchema, clearRegistry } from '../src/index.js';
-import type { ApiSchema } from '../src/index.js';
+import type { ApiSchema, FieldMap } from '../src/index.js';
 
-const userSchema: ApiSchema = {
+const userSchema: FieldMap = {
   id:   { type: 'string' },
   name: { type: 'string' },
 };
 
 const validUser = { id: '1', name: 'Nakshatra' };
 
-// real Axios is a peer dependency only — mock the interceptors interface directly
+// real Axios is a peer dependency only — mock the interceptors interface directly.
+// Like Axios, a status outside 2xx rejects with an error carrying the response,
+// status 0 rejects like a network error (no response), and each interceptor
+// pair is chained with .then(onFulfilled, onRejected)
 function makeAxiosMock(responseData: unknown, status = 200) {
   const requestHandlers: ((cfg: any) => any)[] = [];
   const responseHandlers: ((res: any) => any)[] = [];
+  const rejectionHandlers: ((err: any) => any)[] = [];
 
   const instance = {
     requestHandlers,
@@ -23,8 +27,9 @@ function makeAxiosMock(responseData: unknown, status = 200) {
         use: (fn: (cfg: any) => any) => { requestHandlers.push(fn); return 0; }
       },
       response: {
-        use: (onFulfilled: (res: any) => any, _onRejected: any) => {
+        use: (onFulfilled: (res: any) => any, onRejected: (err: any) => any) => {
           responseHandlers.push(onFulfilled);
+          rejectionHandlers.push(onRejected);
           return 0;
         }
       }
@@ -34,8 +39,23 @@ function makeAxiosMock(responseData: unknown, status = 200) {
       let config = { ...cfg };
       for (const h of requestHandlers) config = h(config);
       const response = { data: responseData, config, status };
-      let result = response;
-      for (const h of responseHandlers) result = h(result);
+
+      let result: Promise<any>;
+      if (status === 0) {
+        result = Promise.reject(Object.assign(new Error('Network Error'), { isAxiosError: true, config }));
+      } else if (status < 200 || status >= 300) {
+        result = Promise.reject(Object.assign(new Error(`Request failed with status code ${status}`), {
+          isAxiosError: true,
+          config,
+          response,
+        }));
+      } else {
+        result = Promise.resolve(response);
+      }
+
+      responseHandlers.forEach((onFulfilled, i) => {
+        result = result.then(onFulfilled, rejectionHandlers[i]);
+      });
       return result;
     }
   };
@@ -107,9 +127,11 @@ describe('createAxiosAdapter', () => {
     await axios.request({ url: '/api/users' });
 
     expect(onDrift).toHaveBeenCalledTimes(1);
-    expect(onDrift).toHaveBeenCalledWith('/api/users', [
-      expect.objectContaining({ field: 'id', expected: 'string', received: 'number' }),
-    ]);
+    expect(onDrift).toHaveBeenCalledWith(
+      '/api/users',
+      [expect.objectContaining({ field: 'id', expected: 'string', received: 'number' })],
+      { method: 'GET', status: 200, pattern: '/api/users', responseTime: expect.any(Number), slow: false, suppressed: 0 }
+    );
   });
 
   it('drifts include driftSeverity and responseTime', async () => {
@@ -143,7 +165,7 @@ describe('createAxiosAdapter', () => {
     expect(console.warn).toHaveBeenCalledWith(
       '[api-diff] Slow response on /api/users — 3000ms exceeded maxResponseTime of 2000ms'
     );
-    expect(onDrift).toHaveBeenCalledWith('/api/users', []);
+    expect(onDrift).toHaveBeenCalledWith('/api/users', [], expect.objectContaining({ slow: true, responseTime: 3000 }));
   });
 
   it('fast clean response does not warn', async () => {
@@ -320,6 +342,162 @@ describe('createAxiosAdapter — calling it again on the same instance', () => {
 
     await expect(a.request({ url: '/api/users' })).rejects.toThrow('Contract drift');
     await expect(b.request({ url: '/api/users' })).resolves.toBeDefined();
+  });
+
+});
+
+// ── 1.0: error responses, method / status schemas, per-endpoint options ──
+
+describe('createAxiosAdapter — error responses', () => {
+
+  const errorSchema: ApiSchema = { error: { type: 'string' }, code: { type: 'number' } };
+
+  it('checks a 4xx body against its status schema', async () => {
+    const axios = makeAxiosMock({ error: 'not found', code: '404' }, 404);
+    const onDrift = vi.fn();
+    defineSchema('/api/users/:id', userSchema);
+    defineSchema('/api/users/:id', errorSchema, { status: 404 });
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+
+    await expect(axios.request({ url: '/api/users/7' })).rejects.toThrow('status code 404');
+    expect(onDrift).toHaveBeenCalledWith(
+      '/api/users/7',
+      [expect.objectContaining({ field: 'code', expected: 'number', received: 'string' })],
+      expect.objectContaining({ status: 404, pattern: '/api/users/:id' })
+    );
+  });
+
+  it('passes the original Axios error on in warn and silent mode', async () => {
+    const axios = makeAxiosMock({ error: 1 }, 500);
+    defineSchema('/api/users', errorSchema, { status: '5xx' });
+    createAxiosAdapter(axios, { mode: 'warn' });
+
+    const error = await axios.request({ url: '/api/users' }).catch(e => e);
+    expect(error.isAxiosError).toBe(true);
+    expect(error.response.status).toBe(500);
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('Contract drift on /api/users'));
+  });
+
+  it('throw mode rejects with the drift error, keeping the Axios error as its cause', async () => {
+    const axios = makeAxiosMock({ error: 1 }, 422);
+    defineSchema('/api/users', errorSchema, { status: '4xx' });
+    createAxiosAdapter(axios, { mode: 'throw' });
+
+    const error = await axios.request({ url: '/api/users' }).catch(e => e);
+    expect(error.message).toContain('Contract drift on /api/users');
+    expect(error.cause.isAxiosError).toBe(true);
+    expect(error.cause.response.status).toBe(422);
+  });
+
+  it('a clean error body passes the original error through in throw mode', async () => {
+    const axios = makeAxiosMock({ error: 'nope', code: 404 }, 404);
+    defineSchema('/api/users', errorSchema, { status: 404 });
+    createAxiosAdapter(axios, { mode: 'throw' });
+
+    const error = await axios.request({ url: '/api/users' }).catch(e => e);
+    expect(error.isAxiosError).toBe(true);
+  });
+
+  it('a schema without status also checks error bodies, as fetch does', async () => {
+    const axios = makeAxiosMock({ message: 'down' }, 503);
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema);
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+
+    await axios.request({ url: '/api/users' }).catch(() => {});
+    expect(onDrift).toHaveBeenCalledTimes(1);
+  });
+
+  it('a success-only schema leaves error responses alone', async () => {
+    const axios = makeAxiosMock({ message: 'down' }, 503);
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema, { status: '2xx' });
+    createAxiosAdapter(axios, { mode: 'throw', onDrift });
+
+    const error = await axios.request({ url: '/api/users' }).catch(e => e);
+    expect(error.isAxiosError).toBe(true);
+    expect(onDrift).not.toHaveBeenCalled();
+  });
+
+  it('network errors with no response pass straight through', async () => {
+    const axios = makeAxiosMock(null, 0);
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema);
+    createAxiosAdapter(axios, { mode: 'throw', onDrift });
+
+    const error = await axios.request({ url: '/api/users' }).catch(e => e);
+    expect(error.message).toBe('Network Error');
+    expect(onDrift).not.toHaveBeenCalled();
+  });
+
+  it('skips non-JSON error bodies', async () => {
+    const axios = makeAxiosMock('<h1>Bad Gateway</h1>', 502);
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema);
+    createAxiosAdapter(axios, { mode: 'throw', onDrift });
+
+    const error = await axios.request({ url: '/api/users' }).catch(e => e);
+    expect(error.isAxiosError).toBe(true);
+    expect(onDrift).not.toHaveBeenCalled();
+  });
+
+  it('a drift error thrown on a 2xx is not checked again as an error response', async () => {
+    const axios = makeAxiosMock({ id: 1, name: 'Nakshatra' });
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema);
+    createAxiosAdapter(axios, { mode: 'throw', onDrift });
+
+    await expect(axios.request({ url: '/api/users' })).rejects.toThrow('Contract drift');
+    expect(onDrift).toHaveBeenCalledTimes(1);
+  });
+
+});
+
+describe('createAxiosAdapter — method schemas and per-endpoint options', () => {
+
+  it('matches the request method', async () => {
+    const created: ApiSchema = { id: { type: 'string' } };
+    const axios = makeAxiosMock({ id: '1' });
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema, { method: 'GET' });
+    defineSchema('/api/users', created, { method: 'POST' });
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+
+    await axios.request({ url: '/api/users', method: 'post' });
+    expect(onDrift).not.toHaveBeenCalled();
+
+    await axios.request({ url: '/api/users', method: 'get' });
+    expect(onDrift).toHaveBeenCalledTimes(1);
+  });
+
+  it('defaults to GET when the config has no method', async () => {
+    const axios = makeAxiosMock({ id: '1' });
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema, { method: 'GET' });
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+
+    await axios.request({ url: '/api/users' });
+    expect(onDrift).toHaveBeenCalledTimes(1);
+  });
+
+  it('per-endpoint strict and ignore override the adapter config', async () => {
+    const axios = makeAxiosMock({ ...validUser, extra: 1, __v: 0 });
+    const onDrift = vi.fn();
+    defineSchema('/api/users', userSchema, { strict: true, ignore: ['__v'] });
+    createAxiosAdapter(axios, { mode: 'silent', strict: false, ignore: ['extra'], onDrift });
+
+    await axios.request({ url: '/api/users' });
+    expect(onDrift.mock.calls[0][1].map((d: any) => d.field)).toEqual(['extra']);
+  });
+
+  it('checks a top-level array response', async () => {
+    const axios = makeAxiosMock([{ id: '1', name: 'a' }, { id: 2, name: 'b' }]);
+    const onDrift = vi.fn();
+    defineSchema('/api/users', { type: 'array', items: userSchema });
+    createAxiosAdapter(axios, { mode: 'silent', onDrift });
+
+    await axios.request({ url: '/api/users' });
+    expect(onDrift.mock.calls[0][1].map((d: any) => d.field)).toEqual(['[1].id']);
   });
 
 });
